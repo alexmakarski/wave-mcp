@@ -109,7 +109,7 @@ Rules:
   - `categoryId`, `vendorId`, `customerId` and `salesTax`;
   - `lines`, for split transactions and journal entries.
 
-  It also takes `dryRun` and `expectedSequence`.
+  It also takes `dryRun` and `expectedSequence`. Saving requires `expectedSequence` from the reviewed version. Removing omitted split lines additionally requires `allowLineRemoval: true`; preview first. Successful saves are reread; do not automatically retry if post-write verification fails.
 - `wave_delete_transaction`.
 
 **Creating transactions.** `wave_create_transaction` and

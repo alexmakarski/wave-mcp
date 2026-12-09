@@ -1155,7 +1155,7 @@ One transaction with every line: bank/card side (anchor), category lines with or
 
 **Edit transaction** · toolset `transactions` · sends (irreversible)
 
-Edit a transaction as in the Wave web app: date, description, notes, reviewed (verified), bank/card account, total amount, category, vendor or customer, or the full set of split lines. Journal entries (journalEntry: true) have no bank side: edit their lines, keeping debits equal to credits. Single-category transactions: use categoryId / vendorId / customerId / amount / salesTax directly. Split transactions: pass lines (every line to keep, with order from wave_get_transaction; omit order to add a line; lines left out are removed). Line amounts include sales tax and must add up to the amount. Reads the transaction first and sends its current sequence, so it never overwrites a newer edit. dryRun=true shows the change without saving. Confirm with the user before changing amounts or accounts. Uses Wave's web-app API (unofficial), which needs a web session: if it is missing or expired, the user runs node <package>/bin/wave-mcp.js login in a terminal on <host>.
+Edit a transaction as in the Wave web app: date, description, notes, reviewed (verified), bank/card account, total amount, category, vendor or customer, or the full set of split lines. Journal entries (journalEntry: true) have no bank side: edit their lines, keeping debits equal to credits. Single-category transactions: use categoryId / vendorId / customerId / amount / salesTax directly. Split transactions: pass lines (every line to keep, with order from wave_get_transaction; omit order to add a line; lines left out are removed). Line amounts include sales tax and must add up to the amount. Saving requires expectedSequence from the record you reviewed. dryRun=true previews without saving. Saved edits are independently read back; category-only edits also check that other fields were preserved. Confirm with the user before changing amounts or accounts. Uses Wave's web-app API (unofficial), which needs a web session: if it is missing or expired, the user runs node <package>/bin/wave-mcp.js login in a terminal on <host>.
 
 | Parameter | Type | Required | Default | Notes |
 |---|---|---|---|---|
@@ -1173,7 +1173,8 @@ Edit a transaction as in the Wave web app: date, description, notes, reviewed (v
 | `lineDescription` | string |  |  | Description on the category line (single-category transactions) |
 | `salesTax` | object {salesTaxId, amount}[] |  |  | Replace the sales taxes on this line ([] removes them). Line amounts include tax. Omitted: unchanged; Wave recalculates taxes it calculated itself when the amount changes, but keeps manually set ones. up to 5 items |
 | `lines` | object {order, accountId, amount, description, vendorId, customerId, salesTax, side}[] |  |  | 1+ items, up to 50 items |
-| `expectedSequence` | integer |  |  | Fail instead of editing if the transaction changed since you read it (sequence from wave_get_transaction). min -9007199254740991 |
+| `expectedSequence` | integer |  |  | Required when saving: sequence from the transaction you reviewed; stale versions are rejected. min -9007199254740991 |
+| `allowLineRemoval` | boolean |  | false | Explicitly permit removing omitted split lines after reviewing a dryRun |
 | `dryRun` | boolean |  | false |  |
 
 ### wave_delete_transaction
@@ -1186,7 +1187,7 @@ Delete a transaction, as the web app's Delete does. Changes the books and accoun
 |---|---|---|---|---|
 | `businessId` | string |  |  | Business ID; defaults to the one wave_get_context reports |
 | `id` | string | yes |  |  |
-| `expectedSequence` | integer |  |  | Fail if the transaction changed since you read it. min -9007199254740991 |
+| `expectedSequence` | integer | yes |  | Required: sequence from the transaction you reviewed. min -9007199254740991 |
 
 ### wave_import_ledger
 

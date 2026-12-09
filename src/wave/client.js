@@ -1,4 +1,5 @@
 import { cli } from '../cli.js';
+import { assertQueryOnly } from './read-only.js';
 import { WaveApiError, WaveAuthError, WaveError, WaveInputError, WaveRateLimitError, describeGraphqlErrors, describeInputErrors } from './errors.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -78,6 +79,7 @@ export class WaveClient {
    * whose messages are safe and actionable to show the model.
    */
   async request(query, variables = {}, { auth = true, keepNulls = false } = {}) {
+    if (this.config.readOnly) assertQueryOnly(query);
     const mutation = isMutation(query);
     const name = operationName(query);
     const body = JSON.stringify({ query, variables: keepNulls ? variables : cleanVariables(variables) });

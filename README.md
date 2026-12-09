@@ -1,5 +1,10 @@
 # Wave MCP
 
+This fork adds transaction reliability fixes and a read-only account audit. See
+[the read-only test guide](docs/READ_ONLY_TEST.md) for setup, changed behavior,
+and the limits of what the test proves. The inherited npm release job is disabled
+outside the upstream repository.
+
 A Model Context Protocol server for [Wave](https://www.waveapps.com) accounting.
 It covers the whole public Wave GraphQL API (every query and every
 non-deprecated mutation), reads and edits transactions through the API Wave's
@@ -63,9 +68,9 @@ behind next.waveapps.com, with the same operations the web app sends. It is
 **unofficial**: Wave can change it without notice, and it only accepts a
 browser session token (see `wave-mcp login` below), not API tokens.
 
-- Edits read the transaction first and send its `sequence` (Wave's optimistic
-  lock), so a change made meanwhile in the web app is never overwritten; pass
-  `expectedSequence` to pin the version you showed the user.
+- Saving edits requires `expectedSequence` from the version you reviewed;
+  `dryRun` can preview without it. Saved edits are independently read back;
+  category-only edits also check preservation of other queried fields.
 - Fields Wave marks as not editable (bank-feed, reconciled, payment or payroll
   transactions) are refused before anything is sent.
 - Line amounts include sales tax and must add up to the total; this is checked
@@ -77,7 +82,7 @@ browser session token (see `wave-mcp login` below), not API tokens.
   patch without saving.
 - Journal entries (`journalEntry: true`) have no bank side: edit their lines,
   with `side` on new lines; debits must equal credits.
-- Verified live on 2026-11-08:
+- The upstream author reports these live checks on 2026-11-08 (not repeated for this fork):
   - Walked every transaction of two real businesses (over 1,300 in all),
     cursor page by cursor page. Each one came back exactly once, in order, and every bank
     balance rebuilt from them matched Wave's to the cent.

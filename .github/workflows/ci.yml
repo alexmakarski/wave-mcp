@@ -30,7 +30,7 @@ jobs:
 
   release:
     needs: test
-    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    if: github.repository == 'agustinsacco/wave-mcp' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     concurrency:
       group: release

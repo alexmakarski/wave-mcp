@@ -16,7 +16,12 @@ async function live(t, { transactions, credentials = BOTH } = {}) {
   const internal = createFakeInternal(transactions ? { transactions } : {});
   const h = await connect(combineFakes(createFakeWave(), internal), { credentials: tempCredentials(credentials), env: { WAVE_BUSINESS_ID: BUSINESS.id } });
   t.after(h.close);
-  return { ...h, internal };
+  // Existing cases exercise writes against the fixture's current reviewed version.
+  // Missing/stale preview versions are covered explicitly in transaction-reliability.test.js.
+  const call = (name, args = {}) => h.call(name, /wave_(update|delete)_transaction/.test(name)
+    ? { expectedSequence: internal.txs.find(tx => tx.id === args.id)?.sequence ?? 1, ...args }
+    : args);
+  return { ...h, internal, call };
 }
 
 const patches = (internal) => internal.calls.filter((c) => c.name === 'TransactionPatch');
@@ -69,7 +74,7 @@ test('list: filters, cursor pagination, page totals and summaries', async (t) =>
   assert.equal(p1.json.hasMore, true);
   assert.equal(p1.json.items[0].date, '2026-10-30', 'newest first');
   assert.equal(p1.json.pageTotals.withdrawals, '100.00');
-  assert.deepEqual(Object.keys(p1.json.items[0]).sort(), ['account', 'amount', 'category', 'date', 'description', 'direction', 'id', 'source', 'verified'].sort());
+  assert.deepEqual(Object.keys(p1.json.items[0]).sort(), ['account', 'amount', 'currency', 'category', 'date', 'description', 'direction', 'id', 'source', 'verified'].sort());
   const p2 = await h.call('wave_list_transactions', { pageSize: 10, cursor: p1.json.nextCursor });
   assert.equal(p2.json.items[0].date, '2026-10-20');
 
@@ -205,7 +210,7 @@ test('update: split lines, balance check and line removal', async (t) => {
   const mixed = await h.call('wave_update_transaction', { id: 'tx-1', categoryId: ACC.uncat.id, lines: [{ order: 1, accountId: ACC.marketing.id, amount: '22.60' }] });
   assert.match(mixed.text, /not both/);
 
-  const merge = await h.call('wave_update_transaction', { id: 'tx-1', amount: '17.35', lines: [{ order: 1, accountId: ACC.marketing.id, amount: '17.35' }] });
+  const merge = await h.call('wave_update_transaction', { id: 'tx-1', amount: '17.35', allowLineRemoval: true, lines: [{ order: 1, accountId: ACC.marketing.id, amount: '17.35' }] });
   assert.equal(merge.isError, false, merge.text);
   assert.match(merge.json.warnings[0], /Removed 1 line/);
   assert.equal(merge.json.transaction.amount, '17.35');

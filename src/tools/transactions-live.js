@@ -1,4 +1,6 @@
 import * as z from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import { transactionTotals, validateTransactionPage } from '../wave/transaction-pages.js';
 import { IOPS } from '../wave/internal-operations.js';
 import { WaveApiError, WaveError, WaveInputError, describeInternalInputErrors } from '../wave/errors.js';
 import { fromMinor, shape, toMinor } from '../format.js';
@@ -48,6 +50,7 @@ export function summarizeTransaction(tx, { full = false } = {}) {
     date: tx.date,
     description: tx.description,
     amount: money(tx.amount),
+    currency: tx.currency?.code,
     direction: tx.direction?.toLowerCase(),
     ...(tx.anchorLineItem ? {} : { journalEntry: true }),
     account: tx.anchorLineItem?.account?.name,
@@ -160,7 +163,7 @@ export function buildPatch(tx, args, taxes = {}) {
   const warnings = [];
   const input = { id: tx.id, sequence: tx.sequence };
   const refuse = (what, flag) => {
-    if (can[flag] === false) throw new WaveError(`Wave does not allow changing the ${what} of this transaction (for example it came from a bank feed, a payment or payroll, or is reconciled).`, { code: 'NOT_EDITABLE' });
+    if (can[flag] !== true) throw new WaveError(`Wave does not allow changing the ${what} of this transaction, or did not supply permission for it.`, { code: 'NOT_EDITABLE' });
   };
 
   if (args.date !== undefined) (refuse('date', 'date'), (input.date = args.date), changed.push('date'));
@@ -201,15 +204,24 @@ export function buildPatch(tx, args, taxes = {}) {
         if (!old) throw new WaveError(`lines[${i}].order ${l.order} is not a line of this transaction (lines: ${[...byOrder.keys()].join(', ')}). Omit order to add a new line.`, { code: 'BAD_INPUT' });
         if (seen.has(l.order)) throw new WaveError(`Line order ${l.order} is listed twice.`, { code: 'BAD_INPUT' });
         seen.add(l.order);
+        if (l.accountId !== old.account?.id) refuse('category', 'category');
+        if (l.salesTax !== undefined) refuse('sales tax', 'salesTax');
         if (l.salesTax === undefined && hasManualTax(old) && toMinor(l.amount) !== toMinor(old.amount)) {
           warnings.push(`Line ${l.order} (${old.account?.name}) keeps its manually set sales tax; pass salesTax on that line to recalculate it.`);
         }
         return defined({ order: l.order, itemType: l.side ? l.side.toUpperCase() : old.itemType, taxAction: old.taxAction, amount: fromMinor(toMinor(l.amount)), description: l.description, category: category(l.accountId), vendorId: l.vendorId, customerId: l.customerId, taxLiabilities: taxes.lines?.[i] });
       }
+      refuse('split structure', 'split');
+      refuse('category', 'category');
+      if (l.salesTax !== undefined) refuse('sales tax', 'salesTax');
       if (!l.side && !newSide) throw new WaveError(`lines[${i}] is a new line on a journal entry: give it a side (debit or credit).`, { code: 'BAD_INPUT' });
       return defined({ itemType: l.side ? l.side.toUpperCase() : newSide, taxAction: defaultTaxAction, amount: fromMinor(toMinor(l.amount)), description: l.description, category: category(l.accountId), vendorId: l.vendorId, customerId: l.customerId, taxLiabilities: taxes.lines?.[i] });
     });
     const removed = current.filter((l) => !seen.has(l.order));
+    if (removed.length) {
+      refuse('split structure', 'split');
+      if (!args.allowLineRemoval && !args.dryRun) throw new WaveError('The patch would remove existing lines. Preview with dryRun, then explicitly set allowLineRemoval=true only if intended.', { code: 'LINE_REMOVAL' });
+    }
     if (removed.length) warnings.push(`Removed ${removed.length} line(s): ${removed.map((l) => `${l.order} ${l.account?.name} ${money(l.amount)}`).join('; ')}.`);
     changed.push('lines');
   } else if (singleLineEdit || (newTotal !== undefined && current.length)) {
@@ -305,7 +317,7 @@ async function buildFilters(ctx, bid, args) {
 async function listPage(ctx, bid, filters, { first, after, sort }) {
   const data = await ctx.internal.request(IOPS.ListTransactions, { businessId: bid, filters, first, after, sort: [SORT[sort]] });
   if (!data.business) throw new WaveError(`Business ${bid} was not found.`, { code: 'NOT_FOUND' });
-  return data.business.transactions;
+  return validateTransactionPage(data.business.transactions, { after });
 }
 
 /** Shared filter arguments of wave_list_transactions and wave_summarize_transactions. */
@@ -353,7 +365,7 @@ export function registerLiveTransactionTools(server, ctx) {
       // row returned (every edge has a cursor), so following it skips nothing.
       const build = (n) => {
         const nodes = edges.slice(0, n).map((e) => e.node);
-        const sum = (dir) => fromMinor(nodes.filter((t) => t.direction === dir).reduce((s, t) => s + toMinor(t.amount), 0));
+        const pageTotals = transactionTotals(nodes);
         const cut = n < edges.length;
         const hasMore = cut || Boolean(conn.pageInfo?.hasNextPage);
         return {
@@ -361,7 +373,7 @@ export function registerLiveTransactionTools(server, ctx) {
           ...(notes.length ? { notes } : {}),
           items: nodes.map((t) => shape(summarizeTransaction(t, { full: args.detail === 'full' }), args.detail)),
           count: nodes.length,
-          pageTotals: { deposits: sum('DEPOSIT'), withdrawals: sum('WITHDRAWAL') },
+          pageTotals: pageTotals.length === 1 ? pageTotals[0] : pageTotals,
           hasMore,
           ...(hasMore ? { nextCursor: cut ? edges[n - 1].cursor : conn.pageInfo.endCursor } : {}),
           ...(cut ? { shortened: `Returned ${n} of ${edges.length} rows to stay under the response size limit; nextCursor continues right after the last row, so nothing is skipped.` } : {}),
@@ -374,6 +386,7 @@ export function registerLiveTransactionTools(server, ctx) {
         n = Math.max(1, Math.min(n - 1, Math.floor((n * budget) / size)));
         out = build(n);
       }
+      if (JSON.stringify(out).length > budget) throw new WaveError('A single transaction exceeds the response limit. Use detail="summary" or increase WAVE_MCP_MAX_RESPONSE_CHARS; no continuation was consumed.', { code: 'RESPONSE_TOO_LARGE' });
       return out;
     },
   });
@@ -417,8 +430,10 @@ export function registerLiveTransactionTools(server, ctx) {
         else (g.out += minor), (g.taxOut += tax);
       };
       let seen = 0, first, last, cursor, truncated = false;
+      const ids = new Set(), cursors = new Set();
       for (;;) {
         const conn = await listPage(ctx, bid, filters, { first: 100, after: cursor, sort: 'date_desc' });
+        validateTransactionPage(conn, { after: cursor, ids, cursors });
         for (const { node: tx } of conn.edges) {
           seen++;
           first = first === undefined || tx.date < first ? tx.date : first;
@@ -459,11 +474,15 @@ export function registerLiveTransactionTools(server, ctx) {
       else rows.sort((a, b) => b.g.out + b.g.in - (a.g.out + a.g.in) || a.key.localeCompare(b.key));
       const kept = rows.slice(0, args.maxGroups);
       const rest = rows.slice(args.maxGroups);
-      const other = rest.length ? rest.reduce((acc, r) => {
+      const overflow = new Map();
+      for (const r of rest) {
+        if (!overflow.has(r.currency)) overflow.set(r.currency, { ...blank(), count: 0 });
+        const acc = overflow.get(r.currency);
         r.g.ids.forEach((id) => acc.ids.add(id));
         acc.out += r.g.out; acc.in += r.g.in; acc.taxOut += r.g.taxOut; acc.taxIn += r.g.taxIn;
-        return acc;
-      }, blank()) : undefined;
+        acc.count++;
+      }
+      const other = [...overflow].map(([currency, g]) => row(g, { currency, groups: g.count }));
       const totalRows = [...totals].map(([currency, g]) => row(g, { currency: currency || undefined }));
       if (multi) notes.push('Transactions are in more than one currency: totals are per currency and not converted.');
       if (!seen) notes.push('No transactions matched these filters.');
@@ -475,7 +494,7 @@ export function registerLiveTransactionTools(server, ctx) {
         ...(seen ? { dates: { from: first, to: last } } : {}),
         totals: multi ? totalRows : totalRows[0] || { transactions: 0, withdrawals: '0.00', deposits: '0.00', net: '0.00' },
         ...(args.groupBy === 'none' ? {} : { groups: kept.map((r) => row(r.g, { [args.groupBy]: r.key, ...(multi ? { currency: r.currency } : {}) })) }),
-        ...(other ? { otherGroups: row(other, { groups: rest.length }) } : {}),
+        ...(other.length ? { otherGroups: other.length === 1 ? other[0] : other } : {}),
         ...(notes.length ? { notes } : {}),
         ...(truncated ? { truncated: `Stopped after ${seen} transactions (WAVE_MCP_SCAN_LIMIT). Narrow the dates or filters for complete totals.` } : {}),
       };
@@ -503,7 +522,7 @@ export function registerLiveTransactionTools(server, ctx) {
     description: [
       'Edit a transaction as in the Wave web app: date, description, notes, reviewed (verified), bank/card account, total amount, category, vendor or customer, or the full set of split lines. Journal entries (journalEntry: true) have no bank side: edit their lines, keeping debits equal to credits.',
       'Single-category transactions: use categoryId / vendorId / customerId / amount / salesTax directly. Split transactions: pass lines (every line to keep, with order from wave_get_transaction; omit order to add a line; lines left out are removed). Line amounts include sales tax and must add up to the amount.',
-      'Reads the transaction first and sends its current sequence, so it never overwrites a newer edit. dryRun=true shows the change without saving. Confirm with the user before changing amounts or accounts.',
+      'Saving requires expectedSequence from the record you reviewed. dryRun=true previews without saving. Saved edits are independently read back; category-only edits also check that other fields were preserved. Confirm with the user before changing amounts or accounts.',
       VIA,
     ].join(' '),
     input: z.object({
@@ -536,10 +555,12 @@ export function registerLiveTransactionTools(server, ctx) {
         .min(1)
         .max(50)
         .optional(),
-      expectedSequence: z.number().int().optional().describe('Fail instead of editing if the transaction changed since you read it (sequence from wave_get_transaction)'),
+      expectedSequence: z.number().int().optional().describe('Required when saving: sequence from the transaction you reviewed; stale versions are rejected'),
+      allowLineRemoval: z.boolean().default(false).describe('Explicitly permit removing omitted split lines after reviewing a dryRun'),
       dryRun: z.boolean().default(false),
     }),
     handler: async (args) => {
+      if (!args.dryRun && args.expectedSequence === undefined) throw new WaveError('Saving requires expectedSequence from wave_get_transaction or a reviewed dryRun.', { code: 'SEQUENCE_REQUIRED' });
       const bid = await ctx.resolveBusinessId(args.businessId);
       const tx = await fetchTransaction(ctx, bid, args.id);
       if (args.expectedSequence !== undefined && args.expectedSequence !== tx.sequence) {
@@ -572,12 +593,28 @@ export function registerLiveTransactionTools(server, ctx) {
         );
       }
       const payload = await write(ctx, IOPS.TransactionPatch, input, 'transactionPatch');
+      let saved;
+      try {
+        saved = await fetchTransaction(ctx, bid, args.id);
+        const record = ({ detailActions, ...fields }) => fields;
+        if (!payload.transaction || !isDeepStrictEqual(record(saved), record(payload.transaction))) throw new Error('the saved record differs from the mutation response');
+        if (changed.length === 1 && changed[0] === 'category') {
+          const expected = structuredClone(tx);
+          if (saved.lineItems?.length !== 1 || saved.lineItems[0].account?.id !== args.categoryId) throw new Error('the requested category was not saved');
+          expected.sequence = saved.sequence;
+          expected.lineItems[0].account = saved.lineItems[0].account;
+          if (!isDeepStrictEqual(record(expected), record(saved))) throw new Error('fields other than the category changed');
+        }
+      } catch (error) {
+        throw new WaveError(`Wave reported the edit applied, but verification failed: ${error.message}. Read the transaction and any side effects before taking further action; do not retry the write automatically.`, { code: 'VERIFY_FAILED' });
+      }
       return shape(
         {
           ok: true,
           changed,
           warnings: warnings.length ? warnings : undefined,
-          transaction: summarizeTransaction(payload.transaction, { full: true }),
+          transaction: summarizeTransaction(saved, { full: true }),
+          verification: { readBack: true, ...(changed.length === 1 && changed[0] === 'category' ? { otherFieldsPreserved: true } : {}) },
           ...(payload.sideEffects?.length ? { otherTransactionsAffected: payload.sideEffects.map((s) => s.id) } : {}),
         },
         'full',
@@ -591,14 +628,14 @@ export function registerLiveTransactionTools(server, ctx) {
     toolset: 'transactions',
     annotations: { ...DELETE, openWorldHint: true },
     description: `Delete a transaction, as the web app's Delete does. Changes the books and account balances: confirm with the user first. Wave refuses for transactions that must be removed at their source (e.g. invoice payments, payroll). ${VIA}`,
-    input: z.object({ businessId, id: z.string().min(1), expectedSequence: z.number().int().optional().describe('Fail if the transaction changed since you read it') }),
+    input: z.object({ businessId, id: z.string().min(1), expectedSequence: z.number().int().describe('Required: sequence from the transaction you reviewed') }),
     handler: async ({ businessId: b, id, expectedSequence }) => {
       const bid = await ctx.resolveBusinessId(b);
       const tx = await fetchTransaction(ctx, bid, id);
       if (expectedSequence !== undefined && expectedSequence !== tx.sequence) {
         throw new WaveError(`The transaction is at sequence ${tx.sequence}, not ${expectedSequence}: it changed since you read it.`, { code: 'STALE' });
       }
-      if (tx.detailActions?.canDelete === false) throw new WaveError('Wave does not allow deleting this transaction here; remove it at its source (the invoice, bill, payment or payroll run).', { code: 'NOT_DELETABLE' });
+      if (tx.detailActions?.canDelete !== true) throw new WaveError('Wave does not allow deleting this transaction here, or did not supply delete permission; remove it at its source.', { code: 'NOT_DELETABLE' });
       const payload = await write(ctx, IOPS.TransactionDelete, { id: tx.id, sequence: tx.sequence }, 'transactionDelete');
       return shape(
         {

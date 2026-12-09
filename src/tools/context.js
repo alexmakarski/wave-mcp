@@ -4,6 +4,7 @@ import { listEnvelope, paginateArray, shape } from '../format.js';
 import { READ, businessId, defineTool, page, pageSize, requireFound } from './common.js';
 import { LIMITATIONS } from '../limitations.js';
 import { WaveError } from '../wave/errors.js';
+import { assertQueryOnly } from '../wave/read-only.js';
 
 function ledgerStatus(l) {
   return { importedAt: l.importedAt, covers: { firstDate: l.stats.firstDate, lastDate: l.stats.lastDate }, transactions: l.stats.transactions, ...(l.business?.id ? { businessId: l.business.id } : {}) };
@@ -136,11 +137,5 @@ export function registerContextTools(server, ctx) {
   });
 }
 
-/** Reject mutations and subscriptions, including ones hidden after a query. */
-export function assertQueryOnly(query) {
-  const stripped = query.replace(/"""[\s\S]*?"""/g, '""').replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/#[^\n]*/g, '');
-  if (/(^|[\s}])(mutation|subscription)\b/.test(stripped)) {
-    throw new WaveError('wave_graphql_query only runs queries. Use the dedicated wave_* write tools for changes.', { code: 'BAD_INPUT' });
-  }
-}
+export { assertQueryOnly } from '../wave/read-only.js';
 
